@@ -1,0 +1,109 @@
+-- =============================================
+-- SISTEMA DE SESIONES CON LIMPIEZA AUTOMÁTICA
+-- MySQL 5.7+ / 8.0+
+-- =============================================
+
+-- Habilitar el programador de eventos (necesario una sola vez)
+SET GLOBAL event_scheduler = ON;
+
+-- Crear la base de datos (opcional)
+-- CREATE DATABASE IF NOT EXISTS app_sesiones CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+-- USE app_sesiones;
+
+-- Crear tabla de sesiones
+DROP TABLE IF EXISTS sesiones;
+
+CREATE TABLE sesiones (
+    session_id VARCHAR(255) NOT NULL PRIMARY KEY,
+    session_data JSON NOT NULL,
+    expires_at DATETIME NOT NULL,
+    
+    -- Columna virtual para búsquedas por user_id (índice rápido)
+    user_id INT AS (CAST(JSON_UNQUOTE(JSON_EXTRACT(session_data, '$.user_id')) AS UNSIGNED)) STORED,
+    
+    -- Índices para rendimiento
+    INDEX idx_expires_at (expires_at),
+    INDEX idx_user_id (user_id),
+    INDEX idx_active_sessions (expires_at, session_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =============================================
+-- EVENTO: Limpiar sesiones expiradas cada 10 minutos
+-- =============================================
+DROP EVENT IF EXISTS ev_limpiar_sesiones_expiradas;
+
+DELIMITER $$
+
+CREATE EVENT ev_limpiar_sesiones_expiradas
+ON SCHEDULE EVERY 10 MINUTE
+STARTS CURRENT_TIMESTAMP
+DO
+BEGIN
+    DELETE FROM sesiones 
+    WHERE expires_at < NOW();
+END$$
+
+DELIMITER ;
+
+-- =============================================
+-- EJEMPLOS DE USO (pruebas)
+-- =============================================
+
+-- 1. Insertar sesión de ejemplo
+INSERT INTO sesiones (session_id, session_data, expires_at) VALUES
+('sess_abc123xyz789', 
+ '{"user_id": 105, "username": "juanperez", "role": "user", "ip": "192.168.1.10", "page_views": 3, "last_activity": "2025-11-05 10:15:00"}',
+ DATE_ADD(NOW(), INTERVAL 30 MINUTE)
+);
+
+INSERT INTO sesiones (session_id, session_data, expires_at) VALUES
+('sess_def456uvw000', 
+ '{"user_id": 200, "username": "admin", "role": "admin", "ip": "10.0.0.5"}',
+ DATE_ADD(NOW(), INTERVAL 1 HOUR)
+);
+
+-- 2. Ver sesiones activas
+SELECT 
+    session_id,
+    JSON_UNQUOTE(JSON_EXTRACT(session_data, '$.username')) AS username,
+    user_id,
+    expires_at,
+    TIMESTAMPDIFF(MINUTE, NOW(), expires_at) AS minutos_restantes
+FROM sesiones 
+WHERE expires_at > NOW()
+ORDER BY expires_at DESC;
+
+-- 3. Renovar sesión (sliding expiration)
+UPDATE sesiones 
+SET 
+    session_data = JSON_SET(
+        session_data,
+        '$.last_activity', NOW(),
+        '$.page_views', COALESCE(CAST(JSON_EXTRACT(session_data, '$.page_views') AS UNSIGNED), 0) + 1
+    ),
+    expires_at = DATE_ADD(NOW(), INTERVAL 30 MINUTE)
+WHERE session_id = 'sess_abc123xyz789'
+  AND expires_at > NOW();
+
+-- 4. Cerrar sesión (logout)
+-- DELETE FROM sesiones WHERE session_id = 'sess_abc123xyz789';
+
+-- 5. Cerrar todas las sesiones de un usuario
+-- DELETE FROM sesiones WHERE user_id = 105;
+
+-- 6. Estadísticas
+SELECT 
+    JSON_UNQUOTE(JSON_EXTRACT(session_data, '$.role')) AS rol,
+    COUNT(*) AS total_sesiones,
+    AVG(TIMESTAMPDIFF(MINUTE, NOW(), expires_at)) AS prom_minutos_vida
+FROM sesiones 
+WHERE expires_at > NOW()
+GROUP BY JSON_UNQUOTE(JSON_EXTRACT(session_data, '$.role'));
+
+-- =============================================
+-- VERIFICAR QUE EL EVENTO ESTÉ ACTIVO
+-- =============================================
+SHOW EVENTS LIKE 'ev_limpiar_sesiones_expiradas';
+
+-- Ver eventos programados
+-- SELECT * FROM information_schema.events WHERE event_name = 'ev_limpiar_sesiones_expiradas';
